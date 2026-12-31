@@ -14,6 +14,7 @@ import base64
 import binascii
 import hashlib
 import hmac
+import http.client
 import json
 import logging
 import os
@@ -40,6 +41,11 @@ DELEGATE_TIMEOUT = 20 * 60
 CHAT_TIMEOUT = 540     # with ROLE_MARGIN this stays under GUARD_MAX_TTL
 CHAT_WAIT = 300        # a chat turn can wait for the other member: the page says so meanwhile
 CHAT_PAGE = 50
+SOCKET_TIMEOUT = 30    # a client that stops reading or sending must not hold a thread, least of all the admin lock
+STOP_QUARANTINE_S = 120  # Hermes reports a stopped turn while a tool it abandoned may still be running
+MAX_IMAGES_TOTAL = 9_500_000  # Hermes refuses a request body above 10,000,000 bytes
+# a failed call to Hermes, a cut-off answer included
+HERMES_ERRORS = (urllib.error.URLError, OSError, http.client.HTTPException, ValueError, KeyError, IndexError)
 REFUSAL = "This assistant only answers Leon and Alina."
 UNREACHABLE = "Sorry, I could not reach the household assistant right now. Please try again in a minute."
 
@@ -200,13 +206,16 @@ def _image_parts(images) -> tuple[list[dict], list[str]] | tuple[int, str]:
         return 400, "Bad request."
     if len(images) > MAX_IMAGES:
         return 413, TOO_MANY_IMAGES
-    parts, names = [], []
+    parts, names, total = [], [], 0
     for im in images:
         name, data = (im.get("name"), im.get("data")) if isinstance(im, dict) else (None, None)
         if not isinstance(name, str) or len(name) > 200 or not isinstance(data, str):
             return 400, "Bad request."
         if len(data) > MAX_IMAGE_B64:
             return 413, "That photo is too large."
+        total += len(data)
+        if total > MAX_IMAGES_TOTAL:
+            return 413, "Those photos are too large together."
         try:
             raw = base64.b64decode(data, validate=True)
         except (binascii.Error, ValueError):
@@ -215,11 +224,16 @@ def _image_parts(images) -> tuple[list[dict], list[str]] | tuple[int, str]:
         if not mime:
             return 400, "Bad request."
         parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{data}"}})
-        names.append(name)
+        names.append(re.sub(r"[\x00-\x1f\x7f\u2028\u2029\[\]]", " ", name))  # a name stands inside the trusted head
     return parts, names
 
 
+_TAGS = r"\[(?:Household member|Current time|Access|Reply format|Photos attached): "
+_FORGED = re.compile(rf"^(?=[^\S\n]*{_TAGS})", re.M)
+
+
 def message_content(head: str, text: str, parts: list[dict], names: list[str]) -> str | list:
+    text = _FORGED.sub("> ", text)  # a member's own line must not read like one of ours
     if not parts:
         return head + text
     return [{"type": "text", "text": f"{head}[Photos attached: {', '.join(names)}]\n{text}"}, *parts]
@@ -250,7 +264,7 @@ def handle_assist(cfg: dict, body: dict) -> tuple[int, dict, str]:
         content = message_content(head + access_line(role, want_admin), text, parts, names)
         try:
             reply = _call_hermes(cfg, content, sid, ASSIST_TIMEOUT)
-        except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError):
+        except HERMES_ERRORS:
             cfg["flight"].taint()
             return 502, {"reply": UNREACHABLE}, name
         return 200, {"reply": reply}, f"{name}{' admin' if role == 'admin' else ''}"
@@ -270,7 +284,7 @@ def handle_delegate(cfg: dict, body: dict) -> tuple[int, dict, str]:
         content = f"{head}{access_line(role, want_admin)}{title}\n\n{body.get('body') or ''}"
         try:
             reply = _call_hermes(cfg, content, f"card-{card}", seconds)
-        except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError):
+        except HERMES_ERRORS:
             cfg["flight"].taint()
             return 502, {"status": "blocked", "text": "household assistant unreachable"}, "delegate"
     first = reply.lstrip().split("\n", 1)[0]
@@ -281,7 +295,7 @@ def handle_delegate(cfg: dict, body: dict) -> tuple[int, dict, str]:
 # ---- the page chat: one lasting chat per member, streamed ----
 
 PAGE_LINE = "[Reply format: shown as text on a page. Lists, headings and tables are fine.]\n"
-_HEAD = re.compile(r"\A(?:\[(?:Household member|Current time|Access|Reply format|Photos attached): [^\n]*\]\n)+")
+_HEAD = re.compile(rf"\A(?:{_TAGS}[^\n]*\]\n)+")
 
 
 def chat_session(member_id: str) -> str:
@@ -316,6 +330,7 @@ class Chats:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._runs: dict[str, str] = {}
+        self._stopped: set[str] = set()
 
     def begin(self, member: str) -> bool:
         with self._lock:
@@ -331,6 +346,18 @@ class Chats:
     def end(self, member: str) -> None:
         with self._lock:
             self._runs.pop(member, None)
+            self._stopped.discard(member)
+
+    def stop(self, member: str) -> str | None:
+        """Marks the member's turn as stopped and returns its run (see run)."""
+        with self._lock:
+            if member in self._runs:
+                self._stopped.add(member)
+            return self._runs.get(member)
+
+    def stopped(self, member: str) -> bool:
+        with self._lock:
+            return member in self._stopped
 
     def run(self, member: str) -> str | None:
         """None: nothing runs. "": waiting for its turn."""
@@ -397,8 +424,12 @@ def chat_turn(cfg: dict, member: str, name: str, text: str, parts: list[dict], n
         if role is None:
             emit("error", {"text": BUSY})
             return "busy"
+        if cfg["chats"].stopped(member):
+            emit("done", {"text": "", "stopped": True})
+            return "stopped"
         head = f"[Household member: {name}]\n{time_line()}\n{access_line(role, want_admin)}{PAGE_LINE}"
         sid, deadline, finished = chat_session(member), time.monotonic() + seconds, False
+        started = False
         try:
             try:
                 _hermes(cfg, "POST", "/api/sessions", {"id": sid}).close()
@@ -412,13 +443,18 @@ def chat_turn(cfg: dict, member: str, name: str, text: str, parts: list[dict], n
                         stop_turn(cfg, member)
                         raise TimeoutError("the turn took too long")
                     if event == "run.started":
+                        started = True
                         cfg["chats"].running(member, data["run_id"])
                         emit("started", {})
+                        if cfg["chats"].stopped(member):
+                            stop_turn(cfg, member)
                     elif event == "assistant.delta":
                         emit("text", {"delta": data["delta"]})
                     elif event in ("tool.started", "tool.completed", "tool.failed"):
                         emit("tool", {"name": data.get("tool_name"), "state": event[5:]})
                     elif event == "assistant.completed":
+                        if data.get("interrupted"):
+                            cfg["flight"].taint(STOP_QUARANTINE_S)
                         emit("done", {"text": data.get("content") or "", "stopped": bool(data.get("interrupted"))})
                     elif event == "error":
                         emit("error", {"text": UNREACHABLE})
@@ -426,20 +462,23 @@ def chat_turn(cfg: dict, member: str, name: str, text: str, parts: list[dict], n
                         finished = True
             if not finished:
                 raise OSError("Hermes closed the stream early")
-        except (urllib.error.URLError, OSError, ValueError, KeyError):
+        except Exception as e:  # whatever broke, Hermes may still be running the turn
             log.exception("chat turn failed")
-            cfg["flight"].taint()
+            refused = not started and isinstance(e, urllib.error.HTTPError) and 400 <= e.code < 500
+            if not refused:
+                cfg["flight"].taint()
             emit("error", {"text": UNREACHABLE})
             return "failed"
         return role
 
 
 def stop_turn(cfg: dict, member: str) -> bool:
-    """Stops the member's own running turn. False: nothing is running."""
-    run = cfg["chats"].run(member)
-    if not run:
+    """Stops the member's own turn, waiting or running. False: there is none."""
+    run = cfg["chats"].stop(member)
+    if run is None:
         return False
-    _hermes(cfg, "POST", f"/v1/runs/{run}/stop", {}).close()
+    if run:
+        _hermes(cfg, "POST", f"/v1/runs/{run}/stop", {}).close()
     return True
 
 
@@ -452,6 +491,8 @@ ROUTES = {
 
 def make_handler(cfg: dict):
     class Handler(BaseHTTPRequestHandler):
+        timeout = cfg.get("socket_timeout", SOCKET_TIMEOUT)
+
         def log_message(self, *a):  # silence default access log
             pass
 
@@ -473,7 +514,7 @@ def make_handler(cfg: dict):
                     return self._send(401, {"ok": False})
                 try:
                     self._send(200, {"me": who[1], **chat_history(cfg, who[0], urllib.parse.parse_qs(query).get("before", [""])[0])})
-                except (urllib.error.URLError, OSError, ValueError, KeyError):
+                except HERMES_ERRORS:
                     log.exception("chat history failed")
                     self._send(502, {"error": UNREACHABLE})
             else:
@@ -489,10 +530,12 @@ def make_handler(cfg: dict):
             if self.path == "/v1/chat/stop":
                 try:
                     return self._send(200, {"stopped": stop_turn(cfg, member)})
-                except (urllib.error.URLError, OSError):
+                except HERMES_ERRORS:
                     return self._send(502, {"error": UNREACHABLE})
             try:
                 n = int(self.headers.get("Content-Length", "0"))
+                if n < 0:
+                    raise ValueError
                 if n > MAX_ASSIST_BODY:
                     return self._send(413, {"error": "That message is too long."})
                 body = json.loads(self.rfile.read(n) or b"{}")
@@ -543,6 +586,8 @@ def make_handler(cfg: dict):
                 return self._send(401, {"ok": False})
             try:
                 n = int(self.headers.get("Content-Length", "0"))
+                if n < 0:
+                    raise ValueError
                 if n > (MAX_ASSIST_BODY if self.path == "/v1/assist" else MAX_TEXT * 4 + 2000):
                     return self._send(413, {"reply": "That message is too long."})
                 body = json.loads(self.rfile.read(n) or b"{}")
@@ -585,10 +630,13 @@ def load_cfg() -> _Cfg:
     roles = RoleFile(e.get("ROLE_FILE", "/run/household-role/role.json") if admin_ids else None)
     if roles.path:
         roles.clear()  # a file left by a crash must not outlive the process that wrote it
-    return _Cfg(assist_key=e["ASSIST_KEY"], api_key=e["API_SERVER_KEY"], delegate_key=e.get("DELEGATE_KEY", ""),
+    cfg = _Cfg(assist_key=e["ASSIST_KEY"], api_key=e["API_SERVER_KEY"], delegate_key=e.get("DELEGATE_KEY", ""),
                 hermes_url=e.get("HERMES_URL", "http://127.0.0.1:8809"), members=MembersView(),
                 admin_ids=admin_ids, roles=roles, flight=Flight(),
                 chat_keys=parse_chat_keys(e.get("CHAT_KEYS", "")), chats=Chats())
+    if set(cfg["chat_keys"]) & {cfg["assist_key"], cfg["delegate_key"], cfg["api_key"]}:
+        raise ValueError("CHAT_KEYS: a chat key must not be another key")
+    return cfg
 
 
 def main() -> None:

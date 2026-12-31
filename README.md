@@ -22,5 +22,5 @@ A member uploads a photo in the Home Assistant Media panel (Local media > Househ
 One lasting, streamed chat per member, for a page. `CHAT_KEYS` in the env file holds `member id:key` pairs (comma list, keys of 32 characters or more, one per member; a bad list stops the start). The key alone decides who speaks, which chat opens and whether admin rights apply; a name, user id or chat id in the request is ignored. All routes take `Authorization: Bearer <chat key>`.
 
 - `GET /v1/chat/messages?before=<cursor>` returns `{"me", "messages": [{"id", "role", "text", "photos", "at"}], "older": cursor or null, "busy"}`.
-- `POST /v1/chat` with `{"text", "images": [{"name", "data"}]}` returns an event stream: `waiting`, `started`, `text {delta}`, `tool {name, state}`, `done {text, stopped}`, `error {text}`. 409 while the member's last message is still being answered. A closed page does not stop the answer.
-- `POST /v1/chat/stop` returns `{"stopped": bool}` and ends only the member's own turn.
+- `POST /v1/chat` with `{"text", "images": [{"name", "data"}]}` returns an event stream: `waiting`, `started`, `text {delta}`, `tool {name, state}`, `done {text, stopped}`, `error {text}`. 409 while the member's last message is still being answered. A closed page does not stop the answer. Photos may total about 9.5 MB of base64.
+- `POST /v1/chat/stop` returns `{"stopped": bool}` and ends only the member's own turn, a waiting one too. After a stopped turn, admin rights stay off for 2 minutes.
