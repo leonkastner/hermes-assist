@@ -429,7 +429,6 @@ def chat_turn(cfg: dict, member: str, name: str, text: str, parts: list[dict], n
             return "stopped"
         head = f"[Household member: {name}]\n{time_line()}\n{access_line(role, want_admin)}{PAGE_LINE}"
         sid, deadline, finished = chat_session(member), time.monotonic() + seconds, False
-        started = False
         try:
             try:
                 _hermes(cfg, "POST", "/api/sessions", {"id": sid}).close()
@@ -443,7 +442,6 @@ def chat_turn(cfg: dict, member: str, name: str, text: str, parts: list[dict], n
                         stop_turn(cfg, member)
                         raise TimeoutError("the turn took too long")
                     if event == "run.started":
-                        started = True
                         cfg["chats"].running(member, data["run_id"])
                         emit("started", {})
                         if cfg["chats"].stopped(member):
@@ -464,7 +462,7 @@ def chat_turn(cfg: dict, member: str, name: str, text: str, parts: list[dict], n
                 raise OSError("Hermes closed the stream early")
         except Exception as e:  # whatever broke, Hermes may still be running the turn
             log.exception("chat turn failed")
-            refused = not started and isinstance(e, urllib.error.HTTPError) and 400 <= e.code < 500
+            refused = not cfg["chats"].run(member) and isinstance(e, urllib.error.HTTPError) and 400 <= e.code < 500
             if not refused:
                 cfg["flight"].taint()
             emit("error", {"text": UNREACHABLE})
