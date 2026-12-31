@@ -6,6 +6,7 @@ Stdlib only. Config comes from the environment:
   DELEGATE_KEY (optional; enables /v1/delegate)
   ADMIN_IDS (comma list of Home Assistant user ids that may use admin rights) and ROLE_FILE (default
   /run/household-role/role.json): without both, nobody is admin
+  CHAT_KEYS (optional; "member id:key" pairs, comma list; enables /v1/chat): the key alone says who is speaking
 """
 from __future__ import annotations
 
@@ -16,10 +17,13 @@ import hmac
 import json
 import logging
 import os
+import re
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from zoneinfo import ZoneInfo
@@ -33,6 +37,9 @@ MAX_ASSIST_BODY = MAX_IMAGES * MAX_IMAGE_B64 + MAX_TEXT * 4 + 4000
 TOO_MANY_IMAGES = f"Höchstens {MAX_IMAGES} Fotos pro Frage."
 ASSIST_TIMEOUT = 170
 DELEGATE_TIMEOUT = 20 * 60
+CHAT_TIMEOUT = 540     # with ROLE_MARGIN this stays under GUARD_MAX_TTL
+CHAT_WAIT = 300        # a chat turn can wait for the other member: the page says so meanwhile
+CHAT_PAGE = 50
 REFUSAL = "This assistant only answers Leon and Alina."
 UNREACHABLE = "Sorry, I could not reach the household assistant right now. Please try again in a minute."
 
@@ -123,6 +130,32 @@ class RoleFile:
             pass
 
 
+@contextmanager
+def admitted(cfg: dict, want_admin: bool, seconds: float, admin_wait: float = ADMIN_WAIT, member_wait: float = MEMBER_WAIT):
+    """Holds a place in the flight for one request. Yields its role ("admin", "member", or None when busy)."""
+    flight, roles = cfg["flight"], cfg["roles"]
+    held = role = flight.enter(want_admin, admin_wait, member_wait)
+    if held is None:
+        yield None
+        return
+    try:
+        if held == "admin":
+            try:
+                roles.set_admin(min(seconds + ROLE_MARGIN, GUARD_MAX_TTL))
+            except OSError:
+                log.exception("role file not writable; running as member")
+                role = "member"
+        yield role
+    finally:
+        if held == "admin":
+            roles.clear()
+        flight.leave(held)  # what was entered, not what it became: leaving as "member" would keep the admin lock for good
+
+
+def access_line(role: str, want_admin: bool) -> str:
+    return ADMIN_LINE if role == "admin" else NO_ADMIN_LINE if want_admin else ""
+
+
 class Members:
     """members.json maps Home Assistant user id -> name; reloaded when the file's mtime changes."""
 
@@ -186,6 +219,12 @@ def _image_parts(images) -> tuple[list[dict], list[str]] | tuple[int, str]:
     return parts, names
 
 
+def message_content(head: str, text: str, parts: list[dict], names: list[str]) -> str | list:
+    if not parts:
+        return head + text
+    return [{"type": "text", "text": f"{head}[Photos attached: {', '.join(names)}]\n{text}"}, *parts]
+
+
 def handle_assist(cfg: dict, body: dict) -> tuple[int, dict, str]:
     """Returns (status, json, who) for POST /v1/assist."""
     text = body.get("text")
@@ -204,36 +243,17 @@ def handle_assist(cfg: dict, body: dict) -> tuple[int, dict, str]:
         parts, names = checked
     sid = session_id(body["user_id"], str(body.get("conversation_id") or "default"))
     head = f"[Household member: {name}]\n{time_line()}\n"
-    flight, roles = cfg["flight"], cfg["roles"]
-    want_admin = body["user_id"] in cfg["admin_ids"] and roles.path is not None
-    role = flight.enter(want_admin)
-    if role is None:
-        return 503, {"reply": BUSY}, name
-    try:
-        if role == "admin":
-            try:
-                roles.set_admin(ASSIST_TIMEOUT + ROLE_MARGIN)
-            except OSError:
-                log.exception("role file not writable; running as member")
-                role = "member"
-        if role == "admin":
-            head += ADMIN_LINE
-        elif want_admin:
-            head += NO_ADMIN_LINE
-        if parts:
-            content = [{"type": "text", "text": f"{head}[Photos attached: {', '.join(names)}]\n{text}"}, *parts]
-        else:
-            content = head + text
+    want_admin = body["user_id"] in cfg["admin_ids"] and cfg["roles"].path is not None
+    with admitted(cfg, want_admin, ASSIST_TIMEOUT) as role:
+        if role is None:
+            return 503, {"reply": BUSY}, name
+        content = message_content(head + access_line(role, want_admin), text, parts, names)
         try:
             reply = _call_hermes(cfg, content, sid, ASSIST_TIMEOUT)
         except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError):
-            flight.taint()
+            cfg["flight"].taint()
             return 502, {"reply": UNREACHABLE}, name
         return 200, {"reply": reply}, f"{name}{' admin' if role == 'admin' else ''}"
-    finally:
-        if role == "admin":
-            roles.clear()
-        flight.leave(role)
 
 
 def handle_delegate(cfg: dict, body: dict) -> tuple[int, dict, str]:
@@ -241,37 +261,186 @@ def handle_delegate(cfg: dict, body: dict) -> tuple[int, dict, str]:
     if not card or not title:
         return 400, {"status": "blocked", "text": "card_id and title are required"}, "bad"
     head = f"[Delegated task from Leon's personal assistant, card {card}]\n{time_line()}\n"
-    flight, roles = cfg["flight"], cfg["roles"]
     # Cards come from Leon's personal assistant, which only Leon reaches, so they carry his admin rights.
-    want_admin = roles.path is not None
-    wait = cfg.get("delegate_wait", DELEGATE_TIMEOUT)
-    role = flight.enter(want_admin, admin_wait=wait, member_wait=wait)
-    if role is None:
-        return 503, {"status": "blocked", "text": BUSY}, "delegate"
-    try:
-        if role == "admin":
-            try:
-                roles.set_admin(min(cfg.get("delegate_timeout", DELEGATE_TIMEOUT) + ROLE_MARGIN, GUARD_MAX_TTL))
-            except OSError:
-                log.exception("role file not writable; running as member")
-                role = "member"
-        if role == "admin":
-            head += ADMIN_LINE
-        elif want_admin:
-            head += NO_ADMIN_LINE
-        content = f"{head}{title}\n\n{body.get('body') or ''}"
+    want_admin = cfg["roles"].path is not None
+    wait, seconds = cfg.get("delegate_wait", DELEGATE_TIMEOUT), cfg.get("delegate_timeout", DELEGATE_TIMEOUT)
+    with admitted(cfg, want_admin, seconds, wait, wait) as role:
+        if role is None:
+            return 503, {"status": "blocked", "text": BUSY}, "delegate"
+        content = f"{head}{access_line(role, want_admin)}{title}\n\n{body.get('body') or ''}"
         try:
-            reply = _call_hermes(cfg, content, f"card-{card}", cfg.get("delegate_timeout", DELEGATE_TIMEOUT))
+            reply = _call_hermes(cfg, content, f"card-{card}", seconds)
         except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError):
-            flight.taint()
+            cfg["flight"].taint()
             return 502, {"status": "blocked", "text": "household assistant unreachable"}, "delegate"
-    finally:
-        if role == "admin":
-            roles.clear()
-        flight.leave(role)
     first = reply.lstrip().split("\n", 1)[0]
     status = "blocked" if first.startswith("BLOCKED:") else "done"
     return 200, {"status": status, "text": reply}, "delegate"
+
+
+# ---- the page chat: one lasting chat per member, streamed ----
+
+PAGE_LINE = "[Reply format: shown as text on a page. Lists, headings and tables are fine.]\n"
+_HEAD = re.compile(r"\A(?:\[(?:Household member|Current time|Access|Reply format|Photos attached): [^\n]*\]\n)+")
+
+
+def chat_session(member_id: str) -> str:
+    """The member's one chat. Built from the member id here, so no caller can name another chat."""
+    return "chat-" + hashlib.sha256(member_id.encode()).hexdigest()[:24]
+
+
+def parse_chat_keys(raw: str) -> dict[str, str]:
+    """"id:key,id:key" -> {key: member id}. A weak or shared key would let one member speak as another: refuse to start."""
+    keys: dict[str, str] = {}
+    for pair in filter(None, (p.strip() for p in raw.split(","))):
+        member, _, key = pair.partition(":")
+        if not member or len(key) < 32 or key in keys:
+            raise ValueError("CHAT_KEYS: every entry needs a member id and its own key of 32 characters or more")
+        keys[key] = member
+    return keys
+
+
+def chat_member(cfg: dict, header: str) -> tuple[str, str] | None:
+    """(member id, name) of the key's owner."""
+    found = None
+    for key, member in cfg["chat_keys"].items():
+        if _key_ok(header, key):
+            found = member
+    name = cfg["members"].get(found)
+    return (found, name) if name else None
+
+
+class Chats:
+    """The chat turns in flight: one per member, with Hermes' run id once it is known."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._runs: dict[str, str] = {}
+
+    def begin(self, member: str) -> bool:
+        with self._lock:
+            if member in self._runs:
+                return False
+            self._runs[member] = ""
+            return True
+
+    def running(self, member: str, run_id: str) -> None:
+        with self._lock:
+            self._runs[member] = run_id
+
+    def end(self, member: str) -> None:
+        with self._lock:
+            self._runs.pop(member, None)
+
+    def run(self, member: str) -> str | None:
+        """None: nothing runs. "": waiting for its turn."""
+        with self._lock:
+            return self._runs.get(member)
+
+
+def _hermes(cfg: dict, method: str, path: str, body: dict | None = None, timeout: float = 15):
+    req = urllib.request.Request(
+        cfg["hermes_url"].rstrip("/") + path, method=method, data=None if body is None else json.dumps(body).encode(),
+        headers={"Authorization": f"Bearer {cfg['api_key']}", "Content-Type": "application/json",
+                 "X-Hermes-Session-Key": "household"})
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+def _text_of(content) -> tuple[str, int]:
+    """(text, number of photos) of a stored message."""
+    if isinstance(content, list):
+        parts = [p for p in content if isinstance(p, dict)]
+        return "\n".join(p.get("text") or "" for p in parts if p.get("type") == "text"), sum("image" in str(p.get("type")) for p in parts)
+    return content or "", 0
+
+
+def chat_history(cfg: dict, member: str, cursor: str = "") -> dict:
+    query = {"limit": CHAT_PAGE, "order": "latest", "include_compacted": "true"} | ({"before_cursor": cursor} if cursor else {})
+    try:
+        with _hermes(cfg, "GET", f"/api/sessions/{chat_session(member)}/messages?{urllib.parse.urlencode(query)}") as r:
+            page = json.load(r)
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+        page = {"data": []}  # nobody has written yet
+    out = []
+    for m in page["data"]:
+        text, photos = _text_of(m.get("content"))
+        if m.get("role") not in ("user", "assistant") or m.get("display_kind") == "hidden" or not (text or photos):
+            continue
+        if m["role"] == "user":
+            text = _HEAD.sub("", text)
+        out.append({"id": m["id"], "role": m["role"], "text": text, "photos": photos, "at": m.get("timestamp")})
+    return {"messages": out, "older": (page.get("pagination") or {}).get("next_cursor"), "busy": cfg["chats"].run(member) is not None}
+
+
+def _sse(stream):
+    """(event, data) pairs of a server-sent event stream; keepalive comments come as (None, None)."""
+    name = None
+    for raw in stream:
+        line = raw.decode("utf-8").rstrip("\r\n")
+        if line.startswith("event: "):
+            name = line[7:]
+        elif line.startswith("data: "):
+            yield name, json.loads(line[6:])
+        elif line.startswith(":"):
+            yield None, None
+
+
+def chat_turn(cfg: dict, member: str, name: str, text: str, parts: list[dict], names: list[str], emit) -> str:
+    """Runs one turn and passes it on through emit(event, data). The caller holds the member's place in cfg["chats"].
+    emit never raises: when the page goes away the turn still runs to its end and stands in the history."""
+    want_admin = member in cfg["admin_ids"] and cfg["roles"].path is not None
+    seconds, wait = cfg.get("chat_timeout", CHAT_TIMEOUT), cfg.get("chat_wait", CHAT_WAIT)
+    emit("waiting", {})
+    with admitted(cfg, want_admin, seconds, member_wait=wait) as role:
+        if role is None:
+            emit("error", {"text": BUSY})
+            return "busy"
+        head = f"[Household member: {name}]\n{time_line()}\n{access_line(role, want_admin)}{PAGE_LINE}"
+        sid, deadline, finished = chat_session(member), time.monotonic() + seconds, False
+        try:
+            try:
+                _hermes(cfg, "POST", "/api/sessions", {"id": sid}).close()
+            except urllib.error.HTTPError as e:
+                if e.code != 409:  # 409: the chat exists already
+                    raise
+            with _hermes(cfg, "POST", f"/api/sessions/{sid}/chat/stream", {"message": message_content(head, text, parts, names)},
+                         timeout=60) as r:  # Hermes sends a keepalive at least every 30 s
+                for event, data in _sse(r):
+                    if time.monotonic() > deadline:
+                        stop_turn(cfg, member)
+                        raise TimeoutError("the turn took too long")
+                    if event == "run.started":
+                        cfg["chats"].running(member, data["run_id"])
+                        emit("started", {})
+                    elif event == "assistant.delta":
+                        emit("text", {"delta": data["delta"]})
+                    elif event in ("tool.started", "tool.completed", "tool.failed"):
+                        emit("tool", {"name": data.get("tool_name"), "state": event[5:]})
+                    elif event == "assistant.completed":
+                        emit("done", {"text": data.get("content") or "", "stopped": bool(data.get("interrupted"))})
+                    elif event == "error":
+                        emit("error", {"text": UNREACHABLE})
+                    elif event == "done":
+                        finished = True
+            if not finished:
+                raise OSError("Hermes closed the stream early")
+        except (urllib.error.URLError, OSError, ValueError, KeyError):
+            log.exception("chat turn failed")
+            cfg["flight"].taint()
+            emit("error", {"text": UNREACHABLE})
+            return "failed"
+        return role
+
+
+def stop_turn(cfg: dict, member: str) -> bool:
+    """Stops the member's own running turn. False: nothing is running."""
+    run = cfg["chats"].run(member)
+    if not run:
+        return False
+    _hermes(cfg, "POST", f"/v1/runs/{run}/stop", {}).close()
+    return True
 
 
 # path -> (config key holding the bearer key, handler). Adding an endpoint is one entry.
@@ -295,12 +464,75 @@ def make_handler(cfg: dict):
             self.wfile.write(data)
 
         def do_GET(self):
-            if self.path == "/health":
+            path, _, query = self.path.partition("?")
+            if path == "/health":
                 self._send(200, {"ok": True})
+            elif path == "/v1/chat/messages":
+                who = chat_member(cfg, self.headers.get("Authorization", ""))
+                if not who:
+                    return self._send(401, {"ok": False})
+                try:
+                    self._send(200, {"me": who[1], **chat_history(cfg, who[0], urllib.parse.parse_qs(query).get("before", [""])[0])})
+                except (urllib.error.URLError, OSError, ValueError, KeyError):
+                    log.exception("chat history failed")
+                    self._send(502, {"error": UNREACHABLE})
             else:
                 self._send(404, {"ok": False})
 
+        def _chat(self) -> None:
+            """POST /v1/chat {text, images?} answers with an event stream; POST /v1/chat/stop ends the member's own turn."""
+            t0 = time.time()
+            who = chat_member(cfg, self.headers.get("Authorization", ""))
+            if not who:
+                return self._send(401, {"ok": False})
+            member, name = who
+            if self.path == "/v1/chat/stop":
+                try:
+                    return self._send(200, {"stopped": stop_turn(cfg, member)})
+                except (urllib.error.URLError, OSError):
+                    return self._send(502, {"error": UNREACHABLE})
+            try:
+                n = int(self.headers.get("Content-Length", "0"))
+                if n > MAX_ASSIST_BODY:
+                    return self._send(413, {"error": "That message is too long."})
+                body = json.loads(self.rfile.read(n) or b"{}")
+                text = body["text"]
+                images = body.get("images") or []
+            except (ValueError, KeyError, TypeError, AttributeError):
+                return self._send(400, {"error": "Bad request."})
+            if not isinstance(text, str) or not (text.strip() or images):
+                return self._send(400, {"error": "I did not get a message."})
+            if len(text) > MAX_TEXT:
+                return self._send(413, {"error": "That message is too long."})
+            parts, names = _image_parts(images)
+            if isinstance(parts, int):
+                return self._send(parts, {"error": names})
+            if not cfg["chats"].begin(member):
+                return self._send(409, {"error": "Your last message is still being answered."})
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                gone = False
+
+                def emit(event: str, data: dict) -> None:
+                    nonlocal gone
+                    if gone:
+                        return
+                    try:
+                        self.wfile.write(f"event: {event}\ndata: {json.dumps(data)}\n\n".encode())
+                    except OSError:
+                        gone = True
+
+                how = chat_turn(cfg, member, name, text, parts, names, emit)
+                log.info("/v1/chat member=%s as=%s images=%d ms=%d", name, how, len(parts), (time.time() - t0) * 1000)
+            finally:
+                cfg["chats"].end(member)
+
         def do_POST(self):
+            if self.path in ("/v1/chat", "/v1/chat/stop"):
+                return self._chat()
             t0 = time.time()
             route = ROUTES.get(self.path)
             if not route:
@@ -355,7 +587,8 @@ def load_cfg() -> _Cfg:
         roles.clear()  # a file left by a crash must not outlive the process that wrote it
     return _Cfg(assist_key=e["ASSIST_KEY"], api_key=e["API_SERVER_KEY"], delegate_key=e.get("DELEGATE_KEY", ""),
                 hermes_url=e.get("HERMES_URL", "http://127.0.0.1:8809"), members=MembersView(),
-                admin_ids=admin_ids, roles=roles, flight=Flight())
+                admin_ids=admin_ids, roles=roles, flight=Flight(),
+                chat_keys=parse_chat_keys(e.get("CHAT_KEYS", "")), chats=Chats())
 
 
 def main() -> None:
