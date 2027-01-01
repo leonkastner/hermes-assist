@@ -23,7 +23,7 @@ class FakeHermes:
         self.chats, self.turns, self.stopped = {}, [], []
         self.gate, self.broken = threading.Event(), False
         self.gate.set()
-        self.cut, self.refuse, self.flood = False, 0, 0
+        self.cut, self.refuse, self.flood, self.not_active = False, 0, 0, 0
         outer = self
 
         class H(BaseHTTPRequestHandler):
@@ -51,6 +51,9 @@ class FakeHermes:
                     outer.chats.setdefault(body["id"], [])
                     return self._json(409 if known else 201, {})
                 if self.path.startswith("/v1/runs/"):
+                    if outer.not_active:  # Hermes has announced the run but not yet registered its agent
+                        outer.not_active -= 1
+                        return self._json(409, {"error": {"code": "run_not_active"}})
                     outer.stopped.append(self.path.split("/")[3])
                     outer.gate.set()
                     return self._json(200, {})
@@ -232,6 +235,22 @@ class ChatTest(unittest.TestCase):
         self.assertEqual(self.call("POST", "/v1/chat/stop", LEON, {})[1], {"stopped": True})
         t.join(5)
         self.assertEqual(self.fake.stopped, ["run-1"])
+
+    def test_a_stop_hermes_is_not_ready_for_is_sent_again(self):
+        self.fake.gate.clear()
+        self.fake.not_active = 1
+        out = []
+        t = threading.Thread(target=lambda: out.append(self.say(ALINA)), daemon=True)
+        t.start()
+        end = time.time() + 5
+        while not self.fake.turns and time.time() < end:
+            time.sleep(0.01)
+        time.sleep(0.1)
+        self.assertEqual(self.call("POST", "/v1/chat/stop", ALINA, {}), (200, {"stopped": True}))
+        self.fake.gate.set()
+        t.join(5)
+        self.assertEqual(self.fake.stopped, ["run-1"])
+        self.assertNotIn("error", [name for name, _ in out[0][1]])
 
     def test_broken_stream_says_so_and_holds_back_admin(self):
         self.fake.broken = True
