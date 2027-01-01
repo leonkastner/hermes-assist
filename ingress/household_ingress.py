@@ -468,7 +468,10 @@ def chat_turn(cfg: dict, member: str, name: str, text: str, parts: list[dict], n
                     elif event == "done":
                         finished = True
                     if not finished and (run := cfg["chats"].unsent_stop(member)):
-                        send_stop(cfg, member, run)  # pressed before Hermes was ready for it
+                        try:
+                            send_stop(cfg, member, run)  # pressed before Hermes was ready for it
+                        except HERMES_ERRORS:  # the answer goes on; the next event tries again
+                            log.exception("stop not delivered")
             if not finished:
                 raise OSError("Hermes closed the stream early")
         except Exception as e:  # whatever broke, Hermes may still be running the turn
