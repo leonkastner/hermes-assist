@@ -331,7 +331,7 @@ class Chats:
         self._lock = threading.Lock()
         self._runs: dict[str, str] = {}
         self._stopped: set[str] = set()
-        self._sent: set[str] = set()  # Hermes has taken the stop
+        self._sent: set[str] = set()  # the stop is on its way to Hermes or there
 
     def begin(self, member: str) -> bool:
         with self._lock:
@@ -361,14 +361,17 @@ class Chats:
         with self._lock:
             return member in self._stopped
 
-    def sent(self, member: str) -> None:
+    def claim_stop(self, member: str) -> str:
+        """The run a stop still has to reach, or "". The caller alone sends it (see send_stop)."""
         with self._lock:
-            self._sent.add(member)
+            run = self._runs.get(member, "") if member in self._stopped - self._sent else ""
+            if run:
+                self._sent.add(member)
+            return run
 
-    def unsent_stop(self, member: str) -> str:
-        """The run a stop still has to reach, or ""."""
+    def unsent(self, member: str) -> None:
         with self._lock:
-            return self._runs.get(member, "") if member in self._stopped - self._sent else ""
+            self._sent.discard(member)
 
     def run(self, member: str) -> str | None:
         """None: nothing runs. "": waiting for its turn."""
@@ -467,7 +470,7 @@ def chat_turn(cfg: dict, member: str, name: str, text: str, parts: list[dict], n
                         emit("error", {"text": UNREACHABLE})
                     elif event == "done":
                         finished = True
-                    if not finished and (run := cfg["chats"].unsent_stop(member)):
+                    if not finished and (run := cfg["chats"].claim_stop(member)):
                         try:
                             send_stop(cfg, member, run)  # pressed before Hermes was ready for it
                         except HERMES_ERRORS:  # the answer goes on; the next event tries again
@@ -489,19 +492,18 @@ def stop_turn(cfg: dict, member: str) -> bool:
     run = cfg["chats"].stop(member)
     if run is None:
         return False
-    if run:
-        send_stop(cfg, member, run)
+    if claimed := cfg["chats"].claim_stop(member):
+        send_stop(cfg, member, claimed)
     return True
 
 
 def send_stop(cfg: dict, member: str, run: str) -> None:
     try:
         _hermes(cfg, "POST", f"/v1/runs/{run}/stop", {}).close()
-    except urllib.error.HTTPError as e:
-        if e.code != 409:  # 409 run_not_active: announced, agent not there yet. The turn sends it again.
+    except HERMES_ERRORS as e:
+        cfg["chats"].unsent(member)  # the turn sends it again
+        if not (isinstance(e, urllib.error.HTTPError) and e.code == 409):  # 409 run_not_active: agent not there yet
             raise
-    else:
-        cfg["chats"].sent(member)
 
 
 # path -> (config key holding the bearer key, handler). Adding an endpoint is one entry.
